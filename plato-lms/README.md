@@ -83,6 +83,8 @@ Configuration snapshots are stored in the app database and contain only workspac
 
 This writes an encrypted, consistent SQLite backup under `instance/backups/`. Schedule the command daily with Windows Task Scheduler and copy the encrypted files to a different disk or account. Do not treat a backup stored beside the live database as disaster recovery. Test restores periodically using a separate copy.
 
+For the deployed Supabase PostgreSQL database, see [`AUTOMATED_BACKUPS.md`](AUTOMATED_BACKUPS.md). The daily GitHub Actions workflow stores encrypted database dump artifacts for seven days and reports successful runs in the administrator dashboard. This is separate from the configuration-only snapshots above.
+
 To register a daily 2:00 AM task for the current Windows user, run this once in PowerShell from the project folder:
 
 ```powershell

@@ -120,6 +120,9 @@ class User(UserMixin, db.Model):
     totp_secret = db.Column(db.String(512))
     totp_enabled = db.Column(db.Boolean, nullable=False, default=False)
     auth_version = db.Column(db.Integer, nullable=False, default=1)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=True, default=utcnow)
+    last_login_at = db.Column(db.DateTime(timezone=True))
+    login_count = db.Column(db.Integer, nullable=False, default=0, server_default='0')
 
     @property
     def is_active(self):
@@ -200,6 +203,23 @@ class PasswordResetToken(db.Model):
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow)
     expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
     used_at = db.Column(db.DateTime(timezone=True))
+
+
+class LoginEvent(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'),
+                        nullable=False, index=True)
+    logged_in_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow)
+    source = db.Column(db.String(20), nullable=False)
+    user = db.relationship(User)
+
+
+class AutomatedBackupRun(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utcnow)
+    artifact_name = db.Column(db.String(160), nullable=False)
+    checksum_sha256 = db.Column(db.String(64), nullable=False)
+    workflow_url = db.Column(db.String(500), nullable=False)
 
 
 DEFAULT_SETTINGS = {
@@ -490,6 +510,14 @@ def issue_api_token(user):
     return token
 
 
+def record_successful_login(user, source):
+    """Record a completed password + TOTP sign-in (never a partial login)."""
+    now = utcnow()
+    user.last_login_at = now
+    user.login_count = (user.login_count or 0) + 1
+    db.session.add(LoginEvent(user=user, logged_in_at=now, source=source))
+
+
 def api_auth(required=True, stages=('full',)):
     def decorate(view):
         @wraps(view)
@@ -748,7 +776,7 @@ def api_verify_totp():
         return api_error('Invalid or expired authenticator code', 401)
     if g.api_claims['stage'] == 'setup':
         user.totp_enabled = True
-        db.session.commit()
+    record_successful_login(user, 'api')
     access_token = issue_api_token(user)
     return jsonify(access_token=access_token, user=api_user_json(user))
 
@@ -1214,6 +1242,7 @@ def mfa_setup():
         code = ''.join(c for c in request.form.get('code', '') if c.isdigit())
         if pyotp.TOTP(secret).verify(code, valid_window=1):
             user.totp_enabled = True
+            record_successful_login(user, 'web')
             db.session.commit()
             next_url = session.pop('mfa_next', url_for('dashboard'))
             session.pop('mfa_pending_user_id', None)
@@ -1247,6 +1276,8 @@ def mfa_verify():
         code = ''.join(c for c in request.form.get('code', '') if c.isdigit())
         secret = totp_secret_for(user)
         if secret and pyotp.TOTP(secret).verify(code, valid_window=1):
+            record_successful_login(user, 'web')
+            db.session.commit()
             next_url = session.pop('mfa_next', url_for('dashboard'))
             session.pop('mfa_pending_user_id', None)
             session.pop('mfa_attempts', None)
@@ -1512,11 +1543,21 @@ def admin_required(view):
 @app.route('/admin')
 @admin_required
 def admin_panel():
-    users = User.query.filter_by(is_deleted=False).all()
+    users = User.query.filter_by(is_deleted=False).order_by(User.created_at.desc().nullslast(), User.id.desc()).all()
     deleted = User.query.filter_by(is_deleted=True).all()
     backups = ConfigBackup.query.order_by(ConfigBackup.created_at.desc()).limit(10).all()
+    automated_backups = AutomatedBackupRun.query.order_by(AutomatedBackupRun.created_at.desc()).limit(10).all()
+    login_events = (LoginEvent.query.join(User).options(joinedload(LoginEvent.user))
+                    .filter(User.is_deleted.is_(False))
+                    .order_by(LoginEvent.logged_in_at.desc()).limit(100).all())
+    new_user_cutoff = utcnow() - timedelta(days=30)
     return render_template('admin.html', users=users, deleted=deleted,
                            settings=current_app_settings(), backups=backups,
+                           automated_backups=automated_backups, login_events=login_events,
+                           new_user_count=User.query.filter(
+                               User.is_deleted.is_(False),
+                               User.created_at >= new_user_cutoff).count(),
+                           password_pepper_configured=bool(PEPPER),
                            student_count=User.query.filter_by(role='student', is_deleted=False).count(),
                            instructor_count=User.query.filter_by(role='instructor', is_deleted=False).count(),
                            admin_count=User.query.filter_by(role='admin', is_deleted=False).count(),
@@ -2071,6 +2112,12 @@ with app.app_context():
             connection.exec_driver_sql('ALTER TABLE "user" ADD COLUMN totp_enabled BOOLEAN NOT NULL DEFAULT FALSE')
         if 'auth_version' not in user_columns:
             connection.exec_driver_sql('ALTER TABLE "user" ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1')
+        if 'created_at' not in user_columns:
+            connection.exec_driver_sql('ALTER TABLE "user" ADD COLUMN created_at TIMESTAMP WITH TIME ZONE')
+        if 'last_login_at' not in user_columns:
+            connection.exec_driver_sql('ALTER TABLE "user" ADD COLUMN last_login_at TIMESTAMP WITH TIME ZONE')
+        if 'login_count' not in user_columns:
+            connection.exec_driver_sql('ALTER TABLE "user" ADD COLUMN login_count INTEGER NOT NULL DEFAULT 0')
 
 if __name__ == '__main__':
     # The Werkzeug debugger allows code execution, so it is opt-in:

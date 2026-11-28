@@ -1,0 +1,82 @@
+name: Plato daily database backup
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plato-daily-database-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Dump and encrypt the application database
+        id: backup
+        env:
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "$SUPABASE_DATABASE_URL" || -z "$BACKUP_ENCRYPTION_KEY" ]]; then
+            echo "Add SUPABASE_DATABASE_URL and BACKUP_ENCRYPTION_KEY in GitHub Actions secrets."
+            exit 1
+          fi
+
+          echo "::add-mask::$SUPABASE_DATABASE_URL"
+          echo "::add-mask::$BACKUP_ENCRYPTION_KEY"
+          output_dir="$RUNNER_TEMP/plato-db-backup"
+          mkdir -p "$output_dir"
+          backup_name="plato-db-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          dump_file="$output_dir/${backup_name}.dump"
+          encrypted_file="$output_dir/${backup_name}.dump.gpg"
+
+          docker run --rm \
+            --env SUPABASE_DATABASE_URL \
+            --volume "$output_dir:/backup" \
+            postgres:17 \
+            sh -c 'pg_dump "$SUPABASE_DATABASE_URL" --format=custom --no-owner --no-acl --schema=public --file "$1"' \
+            sh "/backup/${backup_name}.dump"
+          printf '%s' "$BACKUP_ENCRYPTION_KEY" | gpg --batch --yes \
+            --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 \
+            --output "$encrypted_file" "$dump_file"
+          rm -f "$dump_file"
+
+          checksum="$(sha256sum "$encrypted_file" | cut -d ' ' -f 1)"
+          printf '%s  %s\n' "$checksum" "${backup_name}.dump.gpg" > "$output_dir/SHA256SUMS"
+          echo "name=$backup_name" >> "$GITHUB_OUTPUT"
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+          echo "output_dir=$output_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Save encrypted backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.backup.outputs.name }}
+          path: |
+            ${{ steps.backup.outputs.output_dir }}/*.dump.gpg
+            ${{ steps.backup.outputs.output_dir }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Record successful backup in Plato
+        env:
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          BACKUP_NAME: ${{ steps.backup.outputs.name }}
+          BACKUP_CHECKSUM: ${{ steps.backup.outputs.checksum }}
+          WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql "$SUPABASE_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v backup_name="$BACKUP_NAME" \
+            -v checksum="$BACKUP_CHECKSUM" \
+            -v workflow_url="$WORKFLOW_URL" \
+            -c "INSERT INTO automated_backup_run (artifact_name, checksum_sha256, workflow_url) VALUES (:'backup_name', :'checksum', :'workflow_url')"
