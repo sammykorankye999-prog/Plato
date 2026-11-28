@@ -80,6 +80,6 @@ jobs:
             -v checksum="$BACKUP_CHECKSUM" \
             -v workflow_url="$WORKFLOW_URL" \
             <<'SQL'
-          INSERT INTO automated_backup_run (artifact_name, checksum_sha256, workflow_url)
-          VALUES (:'backup_name', :'checksum', :'workflow_url');
+          INSERT INTO automated_backup_run (created_at, artifact_name, checksum_sha256, workflow_url)
+          VALUES (CURRENT_TIMESTAMP, :'backup_name', :'checksum', :'workflow_url');
           SQL
